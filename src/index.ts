@@ -1,12 +1,22 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
+/** The widest a tab label may be, in terminal columns (a CJK character counts as two). */
 export const MAX_LABEL_CHARS = 16;
 export const CONFIG_FILE = "auto-tab-name.json";
 /** Custom session entry recording a name this extension generated, so a resumed session can tell it from a /name. */
 export const TITLE_ENTRY = "auto-tab-name";
+/** Custom session entry recording the tab this extension renamed and the label it set, written only after a rename succeeds. */
+export const TAB_ENTRY = "auto-tab-name-tab";
+
+export interface TabOwner {
+  tabId: string;
+  label: string;
+}
 
 export type HerdrRun = (args: string[]) => Promise<string>;
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -41,9 +51,36 @@ function contentText(content: UserContent): string {
   return content.flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])).join(" ");
 }
 
+// A complete CSI sequence; Node's stripper misses final bytes such as the X of an erase-character.
+const CSI_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+
+/** The longest prefix of `text`, in whole graphemes, that fits in `width` columns. */
+function clipGraphemes(text: string, width: number): string {
+  let out = "";
+  let used = 0;
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)) {
+    const cells = visibleWidth(segment);
+    if (used + cells > width) break;
+    out += segment;
+    used += cells;
+  }
+  return out;
+}
+
+/**
+ * A tab label for `text`: whole words while they fit in MAX_LABEL_CHARS columns; a first word too long for that is
+ * clipped by grapheme. Terminal control sequences are dropped, and no ellipsis is added.
+ */
 export function shortLabel(text: string): string {
-  const chars = Array.from(text.replace(/\s+/g, " ").trim());
-  return chars.length > MAX_LABEL_CHARS ? `${chars.slice(0, MAX_LABEL_CHARS).join("").trimEnd()}…` : chars.join("");
+  const clean = stripVTControlCharacters(text.replace(CSI_SEQUENCE, "")).replace(/\p{Cc}/gu, " ").replace(/\s+/g, " ").trim();
+  if (visibleWidth(clean) <= MAX_LABEL_CHARS) return clean;
+  let label = "";
+  for (const word of clean.split(" ")) {
+    const next = label ? `${label} ${word}` : word;
+    if (visibleWidth(next) > MAX_LABEL_CHARS) break;
+    label = next;
+  }
+  return label || clipGraphemes(clean, MAX_LABEL_CHARS);
 }
 
 /** The name this extension last generated for the session, read back from its custom entries. */
@@ -53,6 +90,20 @@ function generatedName(ctx: ExtensionContext): string | undefined {
     if (entry?.type === "custom" && entry.customType === TITLE_ENTRY) name = (entry.data as { name?: string } | undefined)?.name;
   }
   return name;
+}
+
+/**
+ * The label this session last set on each tab, from every entry of the session rather than the current branch, so a
+ * tab renamed on a branch navigated away from still counts. Invalid records are skipped.
+ */
+function tabOwners(ctx: ExtensionContext): Map<string, string> {
+  const owners = new Map<string, string>();
+  for (const entry of ctx.sessionManager.getEntries()) {
+    if (entry?.type !== "custom" || entry.customType !== TAB_ENTRY) continue;
+    const data = entry.data as Partial<TabOwner> | undefined;
+    if (typeof data?.tabId === "string" && typeof data.label === "string") owners.set(data.tabId, data.label);
+  }
+  return owners;
 }
 
 function firstUserText(ctx: ExtensionContext): string {
@@ -84,8 +135,8 @@ export function pickTitleModel(ctx: ExtensionContext, configured?: string): Mode
 }
 
 const TITLE_SYSTEM =
-  "You name a coding session from its first user message. Reply with a terse title in the language of the message: " +
-  "at most 6 words, or at most 12 characters for Chinese or Japanese. No quotes, no trailing punctuation. Output the title only.";
+  "You name a coding session from its first user message. Reply with a topic-first title in the language of the message: " +
+  "1 to 3 words that fit within 16 terminal columns (a CJK character counts as two). No quotes, no trailing punctuation. Output the title only.";
 const MAX_PROMPT_CHARS = 1000;
 // A compaction summary leads with its goal but carries the current focus further down.
 const MAX_SUMMARY_CHARS = 4000;
@@ -138,9 +189,11 @@ export default function autoTabName(pi: ExtensionAPI, run: HerdrRun = defaultRun
   // Outside Herdr there is no tab; a subagent shares or owns a tab its parent names.
   if (!paneId || process.env.PI_SUBAGENT_ID) return;
 
-  // The label this session last set; a tab showing anything else besides a bare number was named by someone else.
-  let owned: string | undefined;
+  // The label this session last set on each tab; only a tab still showing that label is ours.
+  let owned = new Map<string, string>();
   let queue: Promise<void> = Promise.resolve();
+  // Set on shutdown: no rename starts after it, and a rename already issued finishes with its marker.
+  let closing = false;
   // One first-prompt title per session; bumped on session_start so a title for a replaced session is dropped.
   let titled = false;
   let generation = 0;
@@ -148,8 +201,9 @@ export default function autoTabName(pi: ExtensionAPI, run: HerdrRun = defaultRun
   let generated: string | undefined;
 
   const sync = (label: string): void => {
-    if (!label) return;
+    if (!label || closing) return;
     queue = queue.then(async () => {
+      if (closing) return;
       try {
         // Only the tab's first pane, the top-left one in layout order, names it: workers and other sessions split
         // off it to the right or below. Herdr reuses freed pane ids, so ids carry no creation order.
@@ -157,14 +211,14 @@ export default function autoTabName(pi: ExtensionAPI, run: HerdrRun = defaultRun
         if (layout.panes[0]?.pane_id !== paneId) return;
         const tab = JSON.parse(await run(["tab", "get", layout.tab_id])).result.tab;
         const current = String(tab.label);
-        // A label matching ours was set by this session before a restart, so it stays ours.
-        if (current === label) {
-          owned = label;
-          return;
-        }
-        if (!/^\d+$/.test(current) && current !== owned) return;
+        // Equal text alone proves nothing: a tab a person named the same is not ours, and a no-op writes nothing.
+        if (current === label) return;
+        const ours = owned.get(layout.tab_id) === current;
+        if (!/^\d+$/.test(current) && !ours) return;
+        if (closing) return;
         await run(["tab", "rename", layout.tab_id, label]);
-        owned = label;
+        owned.set(layout.tab_id, label);
+        pi.appendEntry(TAB_ENTRY, { tabId: layout.tab_id, label } satisfies TabOwner);
       } catch {
         // A tab label is cosmetic; a missing pane or a herdr failure must not disturb the session.
       }
@@ -177,7 +231,7 @@ export default function autoTabName(pi: ExtensionAPI, run: HerdrRun = defaultRun
 
   // Names the session from a source, replacing only `replacing` (no name, or the name generated last time).
   const title = (ctx: ExtensionContext, source: TitleSource, replacing: string | undefined): void => {
-    if (config.title === false || !source.text.trim()) return;
+    if (config.title === false || closing || !source.text.trim()) return;
     const model = pickTitleModel(ctx, config.model);
     if (!model) return;
     const started = generation;
@@ -198,6 +252,7 @@ export default function autoTabName(pi: ExtensionAPI, run: HerdrRun = defaultRun
     titled = false;
     generation++;
     generated = generatedName(ctx);
+    owned = tabOwners(ctx);
     sync(labelFor(ctx, pi.getSessionName()));
   });
   // Runs beside the first turn: the truncated prompt shows at once and the title replaces it when it arrives.
@@ -215,4 +270,11 @@ export default function autoTabName(pi: ExtensionAPI, run: HerdrRun = defaultRun
     title(ctx, { kind: "summary", text: event.compactionEntry.summary }, name);
   });
   pi.on("session_info_changed", (event, ctx) => sync(labelFor(ctx, event.name)));
+  pi.on("session_shutdown", async () => {
+    // Pi awaits this before it invalidates the runtime: queued and pre-rename work is skipped, and the rename in flight
+    // finishes and writes its marker. Title generations are not awaited.
+    closing = true;
+    generation++;
+    await queue;
+  });
 }
