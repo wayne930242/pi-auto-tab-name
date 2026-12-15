@@ -5,7 +5,7 @@ A [pi](https://pi.dev/) extension that names the [Herdr](https://herdr.dev/) tab
 ## How it names a tab
 
 - The session name wins: one set with `/name`, by another extension, or restored on resume.
-- A session without a name gets a title from a small model, written as the session name, so `/resume` and the tab agree. Until it arrives, and whenever it fails, the tab shows the first prompt cut to 16 characters with a trailing `…`.
+- A session without a name gets a title from a small model, written as the session name, so `/resume` and the tab agree. Until it arrives, and whenever it fails, the tab shows the first prompt cut to whole words that fit in 16 terminal columns (a CJK character counts as two); a word too long for that is clipped without an ellipsis. Titles are asked for as 1 to 3 words within the same width. The session name itself is never shortened; only the tab label is.
 - After a compaction, a title this extension generated is regenerated from the compaction summary, so the tab follows the work as it moves on. A name you chose is never replaced.
 - Renaming the session later renames the tab; clearing the name falls back to the first prompt.
 
@@ -26,7 +26,8 @@ Override it in `~/.pi/agent/auto-tab-name.json`:
 
 ## What it leaves alone
 
-- A tab whose label is anything other than a bare number (Herdr's default) or a label this extension set. Rename a tab yourself, or let another tool name it, and the extension stops touching it.
+- A tab whose label is anything other than a bare number (Herdr's default) or a tab this extension renamed. The extension records each rename in the session, so after a reload it still owns only the tab it renamed, and only while that tab shows the label it set. A tab that happens to show the same text is not taken over. Rename a tab yourself, or let another tool name it, and the extension stops touching it.
+- Older labels whose ownership cannot be proven, such as a label cut by an earlier version, are left alone. To let the extension name such a tab again, set the tab to a bare number (rename it to `1` in Herdr), then run `/reload`.
 - Tabs it is not the coordinator of: only the tab's first pane (top-left in layout order) names it, so workers and other sessions split into the tab never change its label.
 - Subagent sessions (`PI_SUBAGENT_ID` set) and sessions outside Herdr (`HERDR_PANE_ID` unset): the extension registers nothing.
 
